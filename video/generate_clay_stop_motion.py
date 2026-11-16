@@ -3,7 +3,7 @@
 
 Rules of the medium (every picture obeys them):
   * Everything in frame is a physical thing on an animator's desk: plasticine, a green
-    cutting mat, a folded paper tent card. No drawn overlays, no vector labels.
+    cutting mat. No drawn overlays, no vector labels.
   * Clay is never created from nothing. Big masses roll in from the spare pile and are
     squashed, pinched or pressed into shape; small details are placed one per picture
     (replacement animation), and at the end everything is kneaded back.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import imageio_ffmpeg
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter
 from scipy.ndimage import gaussian_filter
 import torch
 import torch.nn.functional as F
@@ -200,18 +200,6 @@ GOLD_REST = (-0.46, 0.080, 0.86)
 RING_C = (0.48, 0.70)
 RING_R, RING_TUBE = 0.135, 0.030
 
-CARD_TIMES = [(0.0, 0), (1.3334, 1), (3.0, 2), (6.0, 3), (9.0, 4), (12.0, 5), (15.0, 6), (18.0, 0)]
-CARD_TEXT = [
-    ("for Sanjana", "Always & again", "our story, sculpted in clay"),
-    ("scene 1", "20 Jan 2022", "the day we met"),
-    ("scene 2", "27 Jan · 11 Feb 2022", "first love, first held hands"),
-    ("scene 3", "04 Dec 2022", "the proposal"),
-    ("scene 4", "26 Jan 2023", "our wedding day"),
-    ("scene 5", "03 Aug 2024", "Daivik arrives"),
-    ("scene 6", "09 Sep 2026", "Deeyan arrives"),
-]
-
-
 def figure(P, sc, name, x, z, s, f, col, style, yaw=0.0, lift=0.0, sq=0.0, k=0.016, mix=0.25,
            hand_l=None, hand_r=None, hair=True, eyes=True):
     """A clay figure that is pinched up out of a ball (f = 0 ball, f = 1 figure)."""
@@ -281,10 +269,16 @@ def figure(P, sc, name, x, z, s, f, col, style, yaw=0.0, lift=0.0, sq=0.0, k=0.0
     if eyes and f > 0.98:
         fwd = (sy, 0.0, cy)
         right = (cy, 0.0, -sy)
+        eye_start = len(sc["eyes"])
         for sd in (-1.0, 1.0):
             e = [head_c[i] + head_r * (0.32 * sd * right[i] + 0.925 * fwd[i]) for i in range(3)]
             e[1] += head_r * 0.10
+            if style == "k":
+                # Keep the small beads in front of the displaced face from the camera.
+                toward_camera = CAM_POS - np.asarray(e)
+                e = np.asarray(e) + toward_camera / np.linalg.norm(toward_camera) * (head_r * 0.22)
             sc["eyes"].append((e[0], e[1], e[2], head_r * 0.125))
+        sc["head_features"][name + ".head"] = (eye_start, len(sc["faces"]))
         sc["faces"].append((head_c, head_r, yaw, style))
 
 
@@ -301,11 +295,7 @@ def build_scene(t):
     """Everything on the mat at time t (seconds, 0..24)."""
     t = t % DURATION
     P = []
-    sc = {"prims": P, "eyes": [], "faces": [], "lamps": []}
-    for t0, idx in CARD_TIMES:
-        if t >= t0 - 1e-6:
-            sc["card"] = idx
-
+    sc = {"prims": P, "eyes": [], "faces": [], "lamps": [], "head_features": {}}
     # how kneaded-together the starting lump is (1 at the loop point)
     knead = max(1.0 - ss(0.5, 1.3, t), ss(22.9, 23.7, t))
     kk = lerp(0.016, 0.11, knead)
@@ -525,6 +515,13 @@ def scene_for_picture(pic):
         p["act"] = act
         if act > 0.05:      # a hand never puts a piece back exactly
             j = rng.normal(0.0, 0.0022, 3) * act
+            if p["n"] in sc["head_features"]:
+                eye_start, face_index = sc["head_features"][p["n"]]
+                for eye_index in (eye_start, eye_start + 1):
+                    eye = sc["eyes"][eye_index]
+                    sc["eyes"][eye_index] = tuple(np.asarray(eye[:3]) + j) + (eye[3],)
+                center, radius, yaw, style = sc["faces"][face_index]
+                sc["faces"][face_index] = (tuple(np.asarray(center) + j), radius, yaw, style)
             for key in ("c", "a", "b"):
                 if key in p:
                     p[key] = tuple(np.asarray(p[key]) + j)
@@ -535,17 +532,6 @@ def scene_for_picture(pic):
 # =====================================================================================
 #  Textures (made once on the CPU)
 # =====================================================================================
-
-def find_font(path, want, size):
-    for idx in range(12):
-        try:
-            f = ImageFont.truetype(path, size, index=idx)
-        except Exception:
-            break
-        if f.getname()[1] == want:
-            return f
-    return ImageFont.truetype(path, size)
-
 
 def to_lin(img):
     a = np.asarray(img, dtype=np.float32) / 255.0
@@ -637,59 +623,6 @@ def make_mat_texture():
     return torch.from_numpy(tex).permute(2, 0, 1)[None].contiguous().to(DEV)
 
 
-def make_card_textures():
-    """The animator's folded tent card: one hand-stamped card per scene."""
-    w, h = 1040, 640
-    type_path = "/System/Library/Fonts/Supplemental/AmericanTypewriter.ttc"
-    hand_path = "/System/Library/Fonts/Supplemental/Bradley Hand Bold.ttf"
-    rng = np.random.default_rng(5)
-    out = []
-    for idx, (small, big, hand) in enumerate(CARD_TEXT):
-        paper = np.zeros((h, w, 3), np.float32)
-        fib = gaussian_filter(rng.standard_normal((h, w)).astype(np.float32), (0.7, 5.0))
-        fib = fib / fib.std()
-        blot = gaussian_filter(rng.standard_normal((h, w)).astype(np.float32), 60)
-        blot = blot / blot.std()
-        tone = 1.0 + 0.016 * fib + 0.02 * blot
-        for i, v in enumerate((240, 230, 208)):
-            paper[:, :, i] = v * tone
-        img = Image.fromarray(np.clip(paper, 0, 255).astype(np.uint8)).convert("RGBA")
-        ink = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(ink)
-        d.rectangle([34, 34, w - 34, h - 34], outline=(152, 58, 44, 220), width=5)
-        d.rectangle([48, 48, w - 48, h - 48], outline=(152, 58, 44, 150), width=2)
-        f_small = find_font(type_path, "Bold", 58)
-        d.text((w / 2, 122), small, font=f_small, fill=(70, 20, 20, 255),
-               stroke_width=2, stroke_fill=(70, 20, 20, 255), anchor="mm")
-        size = 148
-        while True:
-            f_big = find_font(type_path, "Bold", size)
-            if d.textlength(big, font=f_big) <= w - 150 or size < 60:
-                break
-            size -= 6
-        d.text((w / 2, 292), big, font=f_big, fill=(12, 10, 14, 255),
-               stroke_width=2, stroke_fill=(12, 10, 14, 255), anchor="mm")
-        d.line([(w / 2 - 150, 396), (w / 2 + 150, 396)], fill=(152, 58, 44, 180), width=3)
-        size = 78
-        while True:
-            f_hand = ImageFont.truetype(hand_path, size)
-            if d.textlength(hand, font=f_hand) <= w - 150 or size < 40:
-                break
-            size -= 4
-        d.text((w / 2, 484), hand, font=f_hand, fill=(12, 28, 62, 255),
-               stroke_width=2, stroke_fill=(12, 28, 62, 255), anchor="mm")
-        # uneven stamp ink
-        a = np.asarray(ink, np.float32)
-        wear = gaussian_filter(rng.standard_normal((h, w)).astype(np.float32), 2.2)
-        wear = np.clip(0.93 + 0.12 * wear / wear.std(), 0.70, 1.0)
-        a[:, :, 3] *= wear
-        ink = Image.fromarray(a.astype(np.uint8), "RGBA").filter(ImageFilter.GaussianBlur(0.35))
-        ink = ink.rotate(float(rng.normal(0, 0.5)), resample=Image.BICUBIC)
-        img = Image.alpha_composite(img, ink).convert("RGB")
-        out.append(torch.from_numpy(to_lin(img)).permute(2, 0, 1)[None].contiguous().to(DEV))
-    return out
-
-
 def make_tiles():
     """Periodic 3D fields: thumb dents / lumps (displacement) and marbling swirl."""
     rng = np.random.default_rng(3)
@@ -726,7 +659,6 @@ class Renderer:
     def __init__(self):
         t0 = time.time()
         self.mat_tex = make_mat_texture()
-        self.cards = make_card_textures()
         disp, swirl = make_tiles()
         self.disp_tile = torch.from_numpy(disp).to(DEV)
         self.disp_static = tile_to_grid(self.disp_tile)
@@ -961,23 +893,6 @@ class Renderer:
         kind = torch.where(tg < tw, 2, 5)          # 2 mat/desk, 5 wall
         kind = torch.where(tc < tbest, 1, kind)    # 1 clay
         tbest = torch.minimum(tbest, tc)
-        quv = torch.zeros((N, 2), device=DEV)
-        qn = zero3.clone()
-        qid = torch.zeros((N,), device=DEV, dtype=torch.long)
-        for qi, (p0, U, V) in enumerate(sc["quads"]):
-            nrm = torch.linalg.cross(U, V)
-            nrm = nrm / nrm.norm()
-            den = (rd * nrm).sum(1)
-            tq = ((p0 - o) * nrm).sum(1) / torch.where(den.abs() < 1e-6, torch.full_like(den, 1e-6), den)
-            hp = o + rd * tq[:, None] - p0
-            a = (hp * U).sum(1) / (U * U).sum()
-            b = (hp * V).sum(1) / (V * V).sum()
-            ok = (tq > 0) & (tq < tbest) & (a >= 0) & (a <= 1) & (b >= 0) & (b <= 1)
-            tbest = torch.where(ok, tq, tbest)
-            kind = torch.where(ok, 3, kind)
-            quv = torch.where(ok[:, None], torch.stack([a, b], 1), quv)
-            qn = torch.where(ok[:, None], nrm[None, :].expand(N, 3), qn)
-            qid = torch.where(ok, qi, qid)
         en = zero3.clone()
         for (ex, ey, ez, er) in sc["eyes"]:
             c = torch.tensor([ex, ey, ez], device=DEV, dtype=torch.float32)
@@ -1084,22 +999,6 @@ class Renderer:
             rough[ig] = (0.62 - 0.30 * (tx[3] - 0.5)) * on_mat + 0.48 * (1.0 - on_mat)
             f0[ig] = 0.045
 
-        # --- tent card ---
-        iq = torch.nonzero(kind == 3).squeeze(1)
-        if iq.numel() > 0:
-            uv = quv[iq]
-            tex = self.cards[sc["card"]]
-            g = torch.stack([uv[:, 0] * 2.0 - 1.0, 1.0 - uv[:, 1] * 2.0], 1).view(1, 1, -1, 2)
-            ca = F.grid_sample(tex, g, mode="bilinear", padding_mode="border", align_corners=False).view(3, -1).t()
-            blank = torch.tensor(srgb(212, 198, 174), device=DEV)[None, :].expand(iq.numel(), 3)
-            alb[iq] = torch.where((qid[iq] == 0)[:, None], ca * 0.76, blank * 0.76)
-            nq = qn[iq]
-            facing = ((nq * rd[iq]).sum(1) > 0).float()[:, None]
-            Nn[iq] = nq * (1.0 - 2.0 * facing)
-            rough[iq] = 0.90
-            f0[iq] = 0.015
-            sss[iq] = 0.05
-
         # --- bead eyes ---
         ie = torch.nonzero(kind == 4).squeeze(1)
         if ie.numel() > 0:
@@ -1141,19 +1040,10 @@ class Renderer:
             spot = spot * spot * (3.0 - 2.0 * spot)
             ekey = (KEY_POWER * (0.10 + 0.90 * spot) / (dist * dist))[:, None] * torch.tensor(KEY_COL, device=DEV)
             ndl = (n * L).sum(1)
-            # shadow ray through the clay grid and the card
+            # shadow ray through the clay grid
             so = p + n * 0.007 + L * 0.004
             tn2, tf2 = self.aabb(so, L)
             vis = (self.march(so, L, tn2, torch.minimum(tf2, dist), steps=40, eps=0.0016) >= INF * 0.5).float()
-            for qi, (p0, U, V) in enumerate(sc["quads"]):
-                nrm = torch.linalg.cross(U, V)
-                den = (L * nrm).sum(1)
-                tq = ((p0 - so) * nrm).sum(1) / torch.where(den.abs() < 1e-6, torch.full_like(den, 1e-6), den)
-                hp = so + L * tq[:, None] - p0
-                qa = (hp * U).sum(1) / (U * U).sum()
-                qb = (hp * V).sum(1) / (V * V).sum()
-                blk = (tq > 0.004) & (tq < dist) & (qa >= 0) & (qa <= 1) & (qb >= 0) & (qb <= 1)
-                vis = vis * (~blk).float()
             # ambient occlusion from the distance field
             ao = torch.ones(il.numel(), device=DEV)
             for dd, wgt in ((0.014, 0.40), (0.04, 0.32), (0.10, 0.24), (0.22, 0.18)):
@@ -1217,21 +1107,6 @@ class Renderer:
     def render(self, sc, width, height, spp):
         self.bake(sc)
         pic = sc["pic"]
-        # the tent card, put down by hand (a little differently each scene)
-        rng = np.random.default_rng(40 + sc["card"])
-        yaw = 0.16 + rng.normal(0, 0.02)
-        x0 = -1.27 + rng.normal(0, 0.008)
-        z0 = 0.72 + rng.normal(0, 0.006)
-        cw, chh, lean = 0.70, 0.43, math.radians(21)
-        U = np.array([math.cos(yaw), 0.0, -math.sin(yaw)]) * cw
-        back = np.array([-math.sin(yaw), 0.0, -math.cos(yaw)])
-        V = (np.array([0.0, 1.0, 0.0]) * math.cos(lean) + back * math.sin(lean)) * chh
-        p0 = np.array([x0, 0.0, z0])
-        V2 = (np.array([0.0, 1.0, 0.0]) * math.cos(lean) - back * math.sin(lean)) * chh
-        p1 = p0 + back * (2.0 * chh * math.sin(lean))
-        tt = lambda a: torch.tensor(a, device=DEV, dtype=torch.float32)
-        sc["quads"] = [(tt(p0), tt(U), tt(V)), (tt(p1), tt(U), tt(V2))]
-
         cpos, rt, up, fw = self.cam
         torch.manual_seed(1234 + pic)
         N = width * height
@@ -1336,7 +1211,7 @@ def main():
             sheet.save(args.out or "clay_sheet.png")
             return
 
-        frames = Path(args.frames) if args.frames else Path(tempfile.gettempdir()) / "heart-of-spades-clay-frames"
+        frames = Path(args.frames) if args.frames else Path(tempfile.gettempdir()) / "heart-of-spades-clay-visible-eyes-frames"
         frames.mkdir(parents=True, exist_ok=True)
         t_start = time.time()
         for pic in range(args.first, args.last):
